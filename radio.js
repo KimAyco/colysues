@@ -30,7 +30,7 @@ function readToken(token, secret, now = Math.floor(Date.now() / 1000)) {
     const p = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
     const good = p.iss === "pixel-fishing-radio" && Number.isInteger(p.uid) && p.uid > 0 && p.uid <= 0xffffffff
       && typeof p.name === "string" && typeof p.room === "string" && Number.isInteger(p.exp) && p.exp > now;
-    return good ? { uid: p.uid, name: p.name, room: p.room } : null;
+    return good ? { uid: p.uid, name: p.name, room: p.room, exp: p.exp } : null;
   } catch {
     return null;
   }
@@ -66,6 +66,7 @@ function createRadio({ secret = process.env.RADIO_SECRET, origins = process.env.
     let last = Date.now();
     let asked = 0;
     ws.me = null;
+    ws.deadline = 0; // the pass's expiry; past it the line closes unless a fresh pass has come in (see below)
     ws.talk = "here";
     ws.listen = "here";
     ws.told = new Set();
@@ -85,11 +86,21 @@ function createRadio({ secret = process.env.RADIO_SECRET, origins = process.env.
         if (!ws.me) {
           ws.me = readToken(msg.token, secret);
           if (!ws.me) return ws.close(4002, "bad token");
+          ws.deadline = ws.me.exp * 1000;
           clearTimeout(wait);
           choose(ws, msg);
           lines.get(ws.me.uid)?.close(4003, "connected again");
           lines.set(ws.me.uid, ws);
           return ws.send("ready");
+        }
+        // a fresh pass keeps the line open and follows the player to a new room; the game only hands one out to a
+        // seated, non-banned player, so a banned player or one who left can't refresh and drops at the deadline below.
+        if (typeof msg.token === "string") {
+          const next = readToken(msg.token, secret);
+          if (next && next.uid === ws.me.uid) {
+            ws.me = next;
+            ws.deadline = next.exp * 1000;
+          }
         }
         choose(ws, msg);
         if (msg.who && Date.now() - asked > 500) {
@@ -138,7 +149,18 @@ function createRadio({ secret = process.env.RADIO_SECRET, origins = process.env.
       }
     }
   }, 30_000);
-  server.on("close", () => clearInterval(sweep));
+  // close a line once its pass has run out and no fresh one came in: this is what ends a banned player's voice,
+  // and stops someone who left a room from being heard or from listening in, within a pass lifetime.
+  const expire = setInterval(() => {
+    const now = Date.now();
+    for (const ws of wss.clients) {
+      if (ws.me && ws.deadline && now > ws.deadline) ws.close(4004, "pass expired");
+    }
+  }, 10_000);
+  server.on("close", () => {
+    clearInterval(sweep);
+    clearInterval(expire);
+  });
 
   return {
     server,
